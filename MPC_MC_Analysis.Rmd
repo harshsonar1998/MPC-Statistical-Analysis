@@ -1,0 +1,222 @@
+---
+title: "MPC Statistical Programmer R Challenge: Indoor-Air Monocarbenzine and Blood
+  Monocarbenzine"
+author: "Harsh Sonar - ISRDI Submission"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Overview
+
+This analysis links three datasets to describe the relationship between indoor-air monocarbenzine (MC) concentration (household-level exposure) and blood MC concentration (participant-level outcome). Because multiple participants are nested within households and share a single household air measurement, the responses within a household are not independent; the primary model is therefore a linear mixed-effects model with a random intercept for household.
+
+The narrative before each code chunk explains the analytic decision that the chunk carries out, so the code itself is kept clean.
+
+# Packages
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(lme4)
+library(lmerTest)
+library(knitr)
+```
+
+# Import
+
+The working directory is set once to the submission folder, after which the three files are read by name. The identifier columns are read as text so that the household key ("H0001") and the participant key ("P780") keep their original form and no leading characters are lost.
+
+```{r import}
+setwd("C:/Submission/ISRDI")
+
+household  <- read.csv("household_sample.csv",  stringsAsFactors = FALSE)
+individual <- read.csv("individual_sample.csv", stringsAsFactors = FALSE)
+members    <- read.csv("household_members.csv", stringsAsFactors = FALSE,
+                       colClasses = "character")
+```
+
+# Data processing
+
+The household identifier is stored as `H0001` in the air-measurement file but as `0001` in the membership file, so the key is reconciled by stripping the leading `H` before joining. Blank housing types are set to `NA`, the sample date is parsed, and the household and participant categorical variables are converted to factors (asthma is labelled from its numeric codes). The three files are then combined with inner joins, so the analytic dataset contains only participants who can be linked to both a household air measurement and a household membership; the effect of that choice on the sample is quantified in the linkage table below.
+
+```{r processing}
+household <- household %>%
+  mutate(HHID = sub("^H", "", HHID),
+         htype = na_if(htype, ""),
+         date = as.Date(date),
+         inst = factor(inst),
+         htype = factor(htype))
+
+individual <- individual %>%
+  mutate(Gender = factor(Gender),
+         Race = factor(Race),
+         Asthma = factor(Asthma, levels = c(1, 2, 3),
+                         labels = c("Yes", "No", "Unsure")))
+
+analytic <- individual %>%
+  inner_join(members, by = "PID") %>%
+  inner_join(household, by = "HHID")
+
+n_part <- n_distinct(analytic$PID)
+n_hh   <- n_distinct(analytic$HHID)
+```
+
+The analytic dataset contains **`r n_part` participants** nested within **`r n_hh` households**. Each participant links to exactly one household, so the number of rows equals the number of participants.
+
+Because the linkage uses inner joins, records that appear in only one file are excluded. The table below reports how many records were available in each file and how many were dropped, so the effect of the linkage is transparent.
+
+```{r linkage}
+link_diag <- data.frame(
+  Step = c("Individual records (blood samples)",
+           "Membership records",
+           "Household records (air measurements)",
+           "Participants in analytic dataset",
+           "Households in analytic dataset",
+           "Individuals dropped: no membership link",
+           "Members dropped: no blood sample",
+           "Member households dropped: no air measurement"),
+  n = c(nrow(individual), nrow(members), nrow(household),
+        n_part, n_hh,
+        sum(!individual$PID %in% members$PID),
+        sum(!members$PID %in% individual$PID),
+        sum(!unique(members$HHID) %in% household$HHID))
+)
+
+kable(link_diag, caption = "Record linkage across the three source files")
+```
+
+```{r members-per-hh}
+members_per_hh <- analytic %>% count(HHID, name = "members")
+table(members_per_hh$members)
+```
+
+# Descriptive statistics
+
+Household-level variables (indoor-air MC, temperature, area, construction year, housing type, instrument) are summarised over the **unique households** in the analytic sample so that larger households do not receive extra weight. Participant-level variables (blood MC and demographic covariates) are summarised over all participants. Continuous variables are reported as mean (SD); categorical variables as n (%). Missing values are counted explicitly. The two helper functions below assemble the table rows and produce no output on their own; the summary tables themselves appear in the two subsections that follow.
+
+```{r desc-helpers}
+cont_row <- function(df, var, label) {
+  x <- df[[var]]
+  data.frame(Characteristic = label,
+             Summary = sprintf("%.2f (%.2f)", mean(x, na.rm = TRUE), sd(x, na.rm = TRUE)),
+             Missing = as.character(sum(is.na(x))))
+}
+
+cat_rows <- function(df, var, label) {
+  x <- addNA(df[[var]], ifany = TRUE)
+  tab <- table(x)
+  pct <- 100 * tab / sum(tab)
+  lvl <- names(tab)
+  lvl[is.na(lvl)] <- "Missing"
+  data.frame(Characteristic = paste0(label, ": ", lvl),
+             Summary = sprintf("%d (%.1f%%)", as.integer(tab), pct),
+             Missing = "")
+}
+```
+
+## Household-level characteristics
+
+```{r desc-household}
+hh_level <- analytic %>% distinct(HHID, .keep_all = TRUE)
+
+hh_table <- bind_rows(
+  cont_row(hh_level, "mc_ppb", "Indoor-air MC (ppb)"),
+  cont_row(hh_level, "temp", "Indoor temperature (C)"),
+  cont_row(hh_level, "area", "Area (sq m)"),
+  cont_row(hh_level, "year", "Construction year"),
+  cat_rows(hh_level, "htype", "Housing type"),
+  cat_rows(hh_level, "inst", "Instrument")
+)
+
+kable(hh_table, caption = paste0("Household-level characteristics (n = ",
+                                 nrow(hh_level), " households)"))
+```
+
+## Participant-level characteristics
+
+```{r desc-participant}
+ind_table <- bind_rows(
+  cont_row(analytic, "Blood_MC", "Blood MC (ug/L)"),
+  cont_row(analytic, "Age", "Age (years)"),
+  cont_row(analytic, "Height", "Height (cm)"),
+  cont_row(analytic, "Weight", "Weight (kg)"),
+  cont_row(analytic, "Tenure", "Tenure (years)"),
+  cat_rows(analytic, "Gender", "Gender"),
+  cat_rows(analytic, "Race", "Race"),
+  cat_rows(analytic, "Asthma", "Asthma")
+)
+
+kable(ind_table, caption = paste0("Participant-level characteristics (n = ",
+                                  nrow(analytic), " participants)"))
+```
+
+# Regression model
+
+## Model choice and justification
+
+The exposure (`mc_ppb`) is measured once per household and is shared by every resident, so blood-MC values from residents of the same household are correlated and are not independent observations. An ordinary linear regression would understate the standard errors of household-level predictors. A **linear mixed-effects model with a random intercept for household** respects this clustered structure while estimating the fixed effect of indoor-air MC on blood MC. A random slope for the exposure is not identifiable, because the exposure is constant within each household. The outcome is treated on its original scale; its distribution is only modestly right-skewed (skewness of about 1), keeping the coefficients directly interpretable in ug/L per ppb.
+
+## Unadjusted model
+
+```{r model-unadjusted}
+m_unadj <- lmer(Blood_MC ~ mc_ppb + (1 | HHID), data = analytic, REML = TRUE)
+summary(m_unadj)
+
+vc <- as.data.frame(VarCorr(m_unadj))
+icc <- vc$vcov[vc$grp == "HHID"] / sum(vc$vcov)
+round(icc, 4)
+```
+
+The intraclass correlation is essentially zero (`r round(icc, 4)`): once the exposure is included, almost none of the variation in blood MC lies between households, so blood-MC values do not cluster meaningfully within households in this sample. The between-household variance is very small, and the fuller adjusted model below is estimated at the boundary (a singular fit) — an expected consequence of clustering this weak. The mixed model remains the design-appropriate choice, but with clustering this negligible its estimates coincide with ordinary least squares, shown below as a robustness check.
+
+## Adjusted model
+
+The adjusted model adds participant-level covariates that plausibly relate to MC uptake or its blood concentration: age, gender, weight, race, and prior asthma diagnosis.
+
+```{r model-adjusted}
+m_adj <- lmer(Blood_MC ~ mc_ppb + Age + Gender + Weight + Race + Asthma +
+                (1 | HHID), data = analytic, REML = TRUE)
+summary(m_adj)
+
+est <- summary(m_adj)$coefficients["mc_ppb", ]
+ci <- confint(m_adj, parm = "mc_ppb", method = "Wald")
+mc_result <- data.frame(
+  Estimate = round(est["Estimate"], 4),
+  SE = round(est["Std. Error"], 4),
+  CI_lower = round(ci[1], 4),
+  CI_upper = round(ci[2], 4),
+  p_value = round(est["Pr(>|t|)"], 4),
+  row.names = "mc_ppb"
+)
+kable(mc_result, caption = "Adjusted fixed effect of indoor-air MC on blood MC")
+```
+
+The adjusted model returns a singular fit because the between-household variance is estimated at zero; this is benign here (it simply confirms the negligible clustering) and does not affect the fixed-effect estimate for the exposure.
+
+## Robustness check: ordinary least squares
+
+```{r model-ols}
+m_ols <- lm(Blood_MC ~ mc_ppb, data = analytic)
+round(coef(summary(m_ols))["mc_ppb", ], 4)
+```
+
+The OLS slope matches the mixed-model slope, confirming that the negligible household clustering does not change the conclusion.
+
+# Interpretation
+
+In this sample, each one-ppb increase in indoor-air MC is associated with an estimated change in blood MC of `r round(mc_result$Estimate, 3)` ug/L (95% CI `r round(mc_result$CI_lower, 3)` to `r round(mc_result$CI_upper, 3)`; p = `r round(mc_result$p_value, 3)`). The confidence interval spans zero and the estimate is very close to zero, so there is **no evidence of an association** between indoor-air MC concentration and blood MC concentration among these residents, before or after covariate adjustment. None of the adjustment covariates showed a meaningful association with blood MC either; the only coefficient nominally reaching p < 0.05 (one gender category, n = 44) would not survive adjustment for multiple comparisons and is not interpreted as a real effect. Substantively, this fictitious sample does not support the hypothesis that airborne MC is readily absorbed into the blood at the concentrations observed.
+
+# Limitations and next steps
+
+Several extensions would strengthen the analysis given more time: incorporating `Tenure` and household `area`/`year` (currently carrying missing values) through multiple imputation rather than listwise deletion; examining whether children absorb MC differently by testing an age-by-exposure interaction or fitting age-stratified models, since the sample spans ages 1 to 97 and includes both adults and children; checking model diagnostics (residual normality and homoscedasticity) and comparing a log-transformed outcome given the modest right skew and the 12 exact-zero blood values; and reconciling the records that failed to link across files (summarised in the linkage table above) to rule out selection introduced by the inner joins.
